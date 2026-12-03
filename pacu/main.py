@@ -14,6 +14,7 @@ import time
 import traceback
 import argparse
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional, Any, Dict, Union, Tuple
 
@@ -34,7 +35,14 @@ try:
 
     from pacu import settings
 
-    from pacu.core.models import AWSKey, PacuSession, migrations
+    from pacu.core.models import AWSKey, ModuleCredential, PacuSession, migrations
+    from pacu.core.credentials import (
+        CredentialAccessDeniedError,
+        CredentialError,
+        CredentialSnapshot,
+        ModuleCredentialManager,
+        RotationResult,
+    )
     from pacu.setup_database import setup_database_if_not_present
     from sqlalchemy import exc, orm  # type: ignore
     from pacu.utils import get_database_connection, set_sigint_handler, decode_accesskey_id
@@ -204,6 +212,8 @@ class Main:
         # NOTE: self.database is the sqlalchemy session since 'session' is reserved for PacuSession objects.
         self.database: orm.session.Session = None
         self.running_module_names: List[str] = []
+        # Per-module credential isolation/rotation manager (lazily bound to self.database).
+        self._module_credential_manager: Optional[ModuleCredentialManager] = None
         self.CATEGORIES: set = load_categories()
 
         # Keyboard interrupt handling state (Issue #474)
@@ -479,6 +489,17 @@ class Main:
     def key_info(self, alias='') -> Union[Dict[str, Any], bool]:
         """ Return the set of information stored in the session's active key
         or the session's key with a specified alias, as a dictionary. """
+        # Inside a module credential scope, key_info() describes that module's
+        # own isolated credential slot so existing modules that consume
+        # key_info() see rotated/per-module credentials without changes.
+        if not alias and self._module_credential_manager is not None and self._module_credential_manager.current_module:
+            try:
+                module_credential = self._module_credential_manager.read_credential()
+            except CredentialError:
+                module_credential = None
+            if module_credential is not None:
+                return module_credential.to_camel_case_dict()
+
         session = self.get_active_session()
 
         if alias == '':
@@ -578,6 +599,220 @@ class Main:
             .filter(AWSKey.key_alias == alias) \
             .scalar()
         return key
+
+    # -------------------------------------------------------------
+    # Per-module credential isolation and rotation
+    # -------------------------------------------------------------
+
+    def get_credential_manager(self) -> ModuleCredentialManager:
+        """Return the Main-owned :class:`ModuleCredentialManager`.
+
+        The manager is created lazily so ``Main()`` can be constructed before
+        ``Main.database`` is assigned (as the test fixtures do).  On first use
+        it seeds the shared baseline from the active PacuSession's current
+        keys and loads any per-module rows persisted in the database.
+        """
+        if self._module_credential_manager is None:
+            manager = ModuleCredentialManager(on_change=self._persist_module_credential_change)
+            pacu_session = self.get_active_session() if self.database is not None else None
+            if pacu_session is not None and pacu_session.access_key_id and pacu_session.secret_access_key:
+                manager.set_baseline(CredentialSnapshot(
+                    module_name=pacu_session.name or 'pacu-session',
+                    access_key_id=pacu_session.access_key_id,
+                    secret_access_key=pacu_session.secret_access_key,
+                    session_token=pacu_session.session_token,
+                    key_alias=pacu_session.key_alias,
+                    source='session',
+                ))
+            self._load_module_credentials(manager, pacu_session)
+            self._module_credential_manager = manager
+        return self._module_credential_manager
+
+    def _sync_credential_baseline(self, pacu_session: PacuSession) -> None:
+        """Update the manager's shared baseline from the active session keys.
+
+        Materialized per-module slots are never rewritten; this only affects
+        modules that materialize their slot later.
+        """
+        if self._module_credential_manager is None:
+            return
+        if not pacu_session.access_key_id or not pacu_session.secret_access_key:
+            return
+        try:
+            self._module_credential_manager.set_baseline(CredentialSnapshot(
+                module_name=pacu_session.name or 'pacu-session',
+                access_key_id=pacu_session.access_key_id,
+                secret_access_key=pacu_session.secret_access_key,
+                session_token=pacu_session.session_token,
+                key_alias=pacu_session.key_alias,
+                source='session',
+            ))
+        except CredentialError:
+            pass
+
+    def _load_module_credentials(self, manager: ModuleCredentialManager, pacu_session: Optional[PacuSession]) -> None:
+        """Load persisted per-module credential rows into the manager."""
+        if self.database is None or pacu_session is None:
+            return
+        try:
+            rows = self.database.query(ModuleCredential).filter(
+                ModuleCredential.session_id == pacu_session.id
+            ).all()
+        except Exception:
+            # A missing/new table (e.g. an older database before migrations)
+            # must not prevent the in-memory isolation layer from working.
+            return
+        for row in rows:
+            if not row.access_key_id or not row.secret_access_key:
+                continue
+            try:
+                snapshot = manager.register(
+                    row.module_name,
+                    {
+                        'access_key_id': row.access_key_id,
+                        'secret_access_key': row.secret_access_key,
+                        'session_token': row.session_token,
+                        'key_alias': row.key_alias,
+                    },
+                    source=row.source or 'persisted',
+                )
+                if row.credential_version and row.credential_version > snapshot.version:
+                    manager.register(
+                        row.module_name,
+                        snapshot.to_camel_case_dict(),
+                        source=row.source or 'persisted',
+                    )
+            except CredentialError:
+                continue
+
+    def _persist_module_credential_change(self, event: str, snapshot: CredentialSnapshot) -> None:
+        """Best-effort durable mirror of a module credential slot change.
+
+        The in-memory manager is authoritative for concurrent execution; any
+        database error here is rolled back and swallowed so persistence can
+        never break module isolation or a rotation fallback.
+        """
+        if self.database is None:
+            return
+        try:
+            pacu_session = self.get_active_session()
+            if pacu_session is None:
+                return
+            row = self.database.query(ModuleCredential).filter(
+                ModuleCredential.session_id == pacu_session.id,
+                ModuleCredential.module_name == snapshot.module_name,
+            ).scalar()
+            if row is None:
+                row = ModuleCredential(session_id=pacu_session.id, module_name=snapshot.module_name)
+                self.database.add(row)
+            row.key_alias = snapshot.key_alias
+            row.access_key_id = snapshot.access_key_id
+            row.secret_access_key = snapshot.secret_access_key
+            row.session_token = snapshot.session_token
+            row.credential_version = snapshot.version
+            row.source = snapshot.source
+            row.status = 'active'
+            row.last_error = None
+            row.last_rotated_at = snapshot.rotated_at
+            self.database.commit()
+        except Exception:
+            try:
+                self.database.rollback()
+            except Exception:
+                pass
+
+    @contextmanager
+    def module_credential_scope(self, module_name: str):
+        """Run a block with ``module_name``'s isolated credentials active.
+
+        Used automatically around every module's ``main()`` in
+        :meth:`exec_module`; also available to callers that run modules in
+        their own threads.  The scope is context-local, so concurrent modules
+        in separate threads never share module identity.
+        """
+        manager = self.get_credential_manager()
+        with manager.scope(module_name):
+            # Materialize an independent copy of the shared baseline so the
+            # module's first boto client already uses its own slot.
+            try:
+                manager.ensure(module_name)
+            except CredentialError:
+                # No baseline and no explicit slot: the boto layer falls back
+                # to the legacy shared-session credential path.
+                pass
+            yield manager
+
+    def register_module_credentials(
+        self,
+        module_name: str,
+        access_key_id: Optional[str] = None,
+        secret_access_key: Optional[str] = None,
+        session_token: Optional[str] = None,
+        key_alias: Optional[str] = None,
+        credential: Union[CredentialSnapshot, Dict[str, Any], None] = None,
+    ) -> CredentialSnapshot:
+        """Assign an explicit isolated credential set to one module."""
+        return self.get_credential_manager().register(
+            module_name,
+            credential,
+            access_key_id=access_key_id,
+            secret_access_key=secret_access_key,
+            session_token=session_token,
+            key_alias=key_alias,
+        )
+
+    #: Aliases for :meth:`register_module_credentials`.
+    set_module_credentials = register_module_credentials
+    assign_module_credentials = register_module_credentials
+
+    def get_module_credentials(
+        self,
+        module_name: Optional[str] = None,
+        requester: Optional[str] = None,
+    ) -> CredentialSnapshot:
+        """Read a module's isolated credentials.
+
+        ``requester`` identifies the calling module for the ownership ACL; a
+        module requesting another module's credentials raises
+        :class:`CredentialAccessDeniedError`.
+        """
+        return self.get_credential_manager().read_credential(module_name, requester=requester)
+
+    def get_module_credential(self, module_name: Optional[str] = None, requester: Optional[str] = None) -> CredentialSnapshot:
+        """Alias for :meth:`get_module_credentials`."""
+        return self.get_module_credentials(module_name, requester=requester)
+
+    def rotate_module_credentials(
+        self,
+        module_name: str,
+        new_credentials: Union[CredentialSnapshot, Dict[str, Any], None] = None,
+        *,
+        provider=None,
+        validator=None,
+        fallback_provider=None,
+        raise_on_failure: bool = False,
+    ) -> RotationResult:
+        """Rotate one module's isolated credentials without affecting others.
+
+        On failure the module keeps its last known-good credential; see
+        :meth:`ModuleCredentialManager.rotate` for the full fallback policy.
+        """
+        return self.get_credential_manager().rotate(
+            module_name,
+            new_credentials,
+            provider=provider,
+            validator=validator,
+            fallback_provider=fallback_provider,
+            raise_on_failure=raise_on_failure,
+        )
+
+    def rotate_module_credential(self, module_name: str, *args, **kwargs) -> RotationResult:
+        """Alias for :meth:`rotate_module_credentials`."""
+        return self.rotate_module_credentials(module_name, *args, **kwargs)
+
+    def module_credential_status(self) -> Dict[str, Any]:
+        """Return a redacted status report of all isolated module slots."""
+        return self.get_credential_manager().status()
 
     # Pacu commands and execution
 
@@ -1079,7 +1314,13 @@ aws_secret_access_key = {}
             self._reset_interrupt_state()
 
             try:
-                summary_data = module.main(command[2:], self)
+                # Every module runs inside its own credential scope.  The scope
+                # is context-local, so concurrent module executions in separate
+                # threads resolve independent per-module credentials; rotating
+                # one module's slot never touches another module's slot or the
+                # shared PacuSession keys.
+                with self.module_credential_scope(module.module_info['name']):
+                    summary_data = module.main(command[2:], self)
                 # If the module's return value is None, it exited early.
                 if summary_data is not None:
                     summary = module.summary(summary_data, self)
@@ -1367,6 +1608,12 @@ aws_secret_access_key = {}
 
         self.database.commit()
 
+        # Keep the isolation baseline in sync with the shared session keys so
+        # modules that start later inherit the newest values.  Slots already
+        # materialized for running/finished modules are intentionally left
+        # untouched: per-module isolation must survive a shared key update.
+        self._sync_credential_baseline(session)
+
         if key_alias is None:
             self.print('\nKeys saved to database.\n')
 
@@ -1414,6 +1661,7 @@ aws_secret_access_key = {}
         session.session_token = chosen_key.session_token
         self.database.add(session)
         self.database.commit()
+        self._sync_credential_baseline(session)
         self.print('AWS key is now {}.'.format(session.key_alias))
 
     def delete_keys(self) -> None:
@@ -1602,7 +1850,7 @@ aws_secret_access_key = {}
                 self.print('  User agent for this session set to:')
                 self.print('    {}'.format(new_ua))
 
-    def get_boto_session(self, region: str = None) -> boto3.session.Session:
+    def get_boto_session(self, region: str = None, module_name: Optional[str] = None) -> boto3.session.Session:
         def set_keys_in_session(boto3_sess, key_alias=None):
             creds = boto3_sess.get_credentials()
             account_id = decode_accesskey_id(creds.access_key)
@@ -1610,6 +1858,23 @@ aws_secret_access_key = {}
                 key_alias = f'from_default-{account_id}'
                 print(f'  Setting keys for account: {account_id}')
             self.set_keys(key_alias=key_alias, access_key_id=creds.access_key, secret_access_key=creds.secret_key, session_token=creds.token)
+
+        # Per-module isolated credentials take precedence when a module scope
+        # is active (normal module execution) or an explicit module is selected.
+        # This path never touches the shared PacuSession credential columns, so
+        # rotating one module cannot change another module's boto session.
+        if self._module_credential_manager is not None or module_name is not None:
+            try:
+                module_credential = self.get_credential_manager().credential_for_boto(module_name)
+            except CredentialAccessDeniedError:
+                raise
+            except CredentialError:
+                module_credential = None
+            if module_credential is not None and module_credential.is_valid():
+                return boto3.session.Session(
+                    region_name=region,
+                    **module_credential.to_boto_session_kwargs(),
+                )
 
         session = self.get_active_session()
         key_alias = session.key_alias or ''
@@ -1655,20 +1920,28 @@ aws_secret_access_key = {}
         user_agent: Optional[str] = None,
         parameter_validation: bool = True,
     ) -> botocore.config.Config:
-        session = self.get_active_session()
+        try:
+            session = self.get_active_session()
+        except Exception:
+            # Concurrent module execution may use a session/DB connection that
+            # cannot be queried from the worker thread; user-agent customization
+            # is optional, so fall back to the default config instead of
+            # failing the AWS client.
+            session = None
 
         # If there is not a custom user_agent passed into this function
         # and session.boto_user_agent is set, use that as the user agent
         # for this client. If both are set, the incoming user_agent will
         # override the session.boto_user_agent. If neither are set, it
         # will be None, and will default to the OS's regular user agent
-        if user_agent is None and session.boto_user_agent is not None:
+        if session is not None and user_agent is None and session.boto_user_agent is not None:
             user_agent = session.boto_user_agent
+        user_agent_extra = session.user_agent_suffix if session is not None else None
 
         return botocore.config.Config(  # type: ignore[attr-defined]
             region_name=region,
             user_agent=user_agent,  # If user_agent=None, botocore will use the real UA which is what we want
-            user_agent_extra=session.user_agent_suffix,
+            user_agent_extra=user_agent_extra,
             retries={
                 'max_attempts': 10,
                 'mode': 'adaptive',
@@ -1682,9 +1955,10 @@ aws_secret_access_key = {}
             region: Optional[str] = None,
             user_agent: Optional[str] = None,
             parameter_validation: bool = True,
+            module_name: Optional[str] = None,
     ) -> Any:
         try:
-            aws_sess = self.get_boto_session()
+            aws_sess = self.get_boto_session(module_name=module_name)
         except UserWarning as e:
             print(e.args)
             return None
@@ -1697,10 +1971,11 @@ aws_secret_access_key = {}
             service: str,
             region: Union[str, None] = None,
             user_agent: Union[str, None] = None,
-            parameter_validation: bool = True
+            parameter_validation: bool = True,
+            module_name: Optional[str] = None,
     ) -> Any:
         try:
-            aws_sess = self.get_boto_session()
+            aws_sess = self.get_boto_session(module_name=module_name)
         except UserWarning as e:
             print(e.args)
             return None

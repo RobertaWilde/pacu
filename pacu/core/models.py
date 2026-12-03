@@ -3,7 +3,7 @@ import json
 import copy
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, ForeignKey, inspect, Integer, Text, orm, text
+    Boolean, Column, DateTime, ForeignKey, inspect, Integer, Text, UniqueConstraint, orm, text
 )
 from sqlalchemy.orm import relationship, Session
 from sqlalchemy_utils import JSONType  # type: ignore
@@ -11,6 +11,46 @@ from sqlalchemy_utils import JSONType  # type: ignore
 from pacu.core.base import Base, engine
 from pacu.core.mixins import ModelUpdateMixin
 from pacu.utils import remove_empty_from_dict
+
+
+class ModuleCredential(Base, ModelUpdateMixin):
+    """Per-module isolated credential slot.
+
+    Each row stores the credential snapshot currently assigned to one module
+    within one Pacu session.  The in-memory ``ModuleCredentialManager`` is the
+    authoritative runtime state (thread-safe for concurrent module execution);
+    this table is the durable mirror used across Pacu restarts and for audit.
+    Rotating one module only updates its own row; the shared
+    ``PacuSession.access_key_id`` columns are never touched by module rotation.
+    """
+
+    __tablename__ = 'module_credential'
+    __table_args__ = (
+        UniqueConstraint('session_id', 'module_name', name='uq_module_credential_session_module'),
+    )
+
+    id = Column(Integer, primary_key=True)
+
+    session_id = Column(Integer, ForeignKey('pacu_session.id', ondelete='CASCADE'), nullable=False)
+    session = relationship("PacuSession", back_populates="module_credentials")
+
+    module_name = Column(Text, nullable=False)
+    key_alias = Column(Text)
+    access_key_id = Column(Text)
+    secret_access_key = Column(Text)
+    session_token = Column(Text)
+    credential_version = Column(Integer, nullable=False, default=1)
+    source = Column(Text)
+    status = Column(Text, nullable=False, default='active')
+    last_error = Column(Text)
+    last_rotated_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created = Column(DateTime, default=datetime.datetime.utcnow)
+    updated = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+    def __repr__(self):
+        return '<ModuleCredential #{}: {} @ {} (v{})>'.format(
+            self.id, self.module_name, self.key_alias, self.credential_version
+        )
 
 
 class AWSKey(Base, ModelUpdateMixin):
@@ -105,6 +145,7 @@ class PacuSession(Base, ModelUpdateMixin):
     )
 
     aws_keys = relationship('AWSKey', back_populates='session', cascade='all, delete-orphan', lazy='dynamic')
+    module_credentials = relationship('ModuleCredential', back_populates='session', cascade='all, delete-orphan', lazy='dynamic')
 
     id = Column(Integer, primary_key=True)
     created = Column(DateTime, default=datetime.datetime.utcnow)
@@ -259,5 +300,9 @@ def migrations(database: 'Session'):
                 'ALTER TABLE %s ADD COLUMN %s %s DEFAULT "{}" NOT NULL'
                 % (PacuSession.__tablename__, svc, column_type)
             ))
+
+    # Per-module credential isolation table (new in this version).  create_all
+    # handles fresh databases; checkfirst creates the table on existing DBs.
+    ModuleCredential.__table__.create(bind=database.bind, checkfirst=True)
 
 
